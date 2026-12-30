@@ -31,13 +31,38 @@ open class MainActivity : Activity() {
         super.onResume()
         if (!editing && prefs.contains("pin")) shown = -1 // keep half-typed settings
         handler.post(tick)
-        if (intent.getBooleanExtra("arm", false)) { // tapped the restart reminder
-            intent.removeExtra("arm")
-            getSystemService(android.app.NotificationManager::class.java).cancel(3)
-            // never ARM a running service: that would end a silent alert without a PIN
-            if (GuardService.state == GuardService.OFF && allowed() && prefs.contains("pin")) send("ARM")
-        }
+        // service was killed: restore it without ending a silent alert
+        if (prefs.getBoolean("on", false) && GuardService.state == GuardService.OFF && allowed()) send("RESTORE")
     }
+    override fun onCreate(b: Bundle?) {
+        super.onCreate(b)
+        window.statusBarColor = bg; window.navigationBarColor = bg
+        window.decorView.systemUiVisibility = android.view.View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or
+            android.view.View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+        if (!prefs.getBoolean("asked", false)) { prefs.edit().putBoolean("asked", true).apply(); askBasic() }
+    }
+
+    private val bg = Color.parseColor("#FFF4F1")
+    private val ink = Color.parseColor("#3D1F35")
+    private val rose = Color.parseColor("#C93A5B")
+    private val leaf = Color.parseColor("#2F7A60")
+    private val blush = Color.parseColor("#F9DDE1")
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+    private fun round(c: Int, r: Int) = android.graphics.drawable.GradientDrawable().apply { setColor(c); cornerRadius = dp(r).toFloat() }
+    private fun askBasic() = requestPermissions(arrayOf(ACCESS_FINE_LOCATION, ACCESS_COARSE_LOCATION, SEND_SMS, POST_NOTIFICATIONS), 1)
+    private fun always() = checkSelfPermission(ACCESS_BACKGROUND_LOCATION) == PackageManager.PERMISSION_GRANTED
+    private fun unrestricted() = getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(packageName)
+    private fun packageUri() = android.net.Uri.parse("package:$packageName")
+    private fun askBattery() {
+        if (!unrestricted()) startActivity(Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, packageUri()))
+    }
+    private fun askAlways() {
+        android.app.AlertDialog.Builder(this).setTitle("Stay on after a restart")
+            .setMessage("On the next screen, choose “Allow all the time” for location.")
+            .setPositiveButton("Continue") { _, _ -> requestPermissions(arrayOf(ACCESS_BACKGROUND_LOCATION), 2) }
+            .setNegativeButton("Not now") { _, _ -> askBattery() }.show()
+    }
+
     override fun onPause() { super.onPause(); handler.removeCallbacks(tick) }
 
     private fun send(action: String) =
@@ -53,31 +78,39 @@ open class MainActivity : Activity() {
         if (this is AlarmActivity && shown < GuardService.COUNTDOWN) { finish(); return }
         val busy = shown >= GuardService.COUNTDOWN
 
-        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(64, 128, 64, 64) }
-        fun text(s: String, size: Float) = box.addView(TextView(this).apply {
-            text = s; textSize = size; gravity = android.view.Gravity.CENTER; setPadding(0, 16, 0, 32)
-        })
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(24), dp(32), dp(24), dp(32)) }
+        fun add(v: android.view.View, h: Int = -2, top: Int = 12, w: Int = -1) =
+            box.addView(v, LinearLayout.LayoutParams(w, h).apply { topMargin = dp(top); gravity = android.view.Gravity.CENTER_HORIZONTAL })
+        fun text(s: String, size: Float, color: Int = ink, serif: Boolean = false, top: Int = 8) = add(TextView(this).apply {
+            text = s; textSize = size; setTextColor(color); gravity = android.view.Gravity.CENTER
+            if (serif) typeface = android.graphics.Typeface.create("serif", android.graphics.Typeface.BOLD)
+        }, top = top)
         fun field(hint: String, value: String, type: Int = InputType.TYPE_CLASS_TEXT) = EditText(this).also {
-            it.hint = hint; it.inputType = type; it.setText(value); box.addView(it)
+            text(hint, 14f, top = 14)
+            it.inputType = type; it.setText(value); it.setTextColor(ink); it.background = round(Color.WHITE, 16)
+            it.setPadding(dp(16), 0, dp(16), 0); add(it, dp(52), 6)
         }
         fun saved(key: String) = prefs.getString(key, "")!!
-        fun button(s: String, color: Int? = null, f: () -> Unit) = box.addView(Button(this).apply {
-            text = s; textSize = 20f; isAllCaps = false; setOnClickListener { f() }
-            if (color != null) { backgroundTintList = ColorStateList.valueOf(color); setTextColor(Color.WHITE) }
-        })
+        fun button(s: String, color: Int? = null, f: () -> Unit) = add(Button(this).apply {
+            text = s; textSize = 17f; isAllCaps = false; stateListAnimator = null; setOnClickListener { f() }
+            background = round(color ?: blush, 28); setTextColor(if (color != null) Color.WHITE else ink)
+        }, dp(56))
         val secret = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
-        val red = Color.rgb(198, 40, 40)
         val setUp = prefs.contains("pin")
         if (busy) helping = false
         val helpOpen = helping && setUp
         val settingsOpen = !busy && !helpOpen && (editing || !setUp)
-        fun steps(s: String) = box.addView(TextView(this).apply {
-            text = s; textSize = 17f; setPadding(0, 0, 0, 32)
-        })
+        fun steps(s: String) = text(s, 16f, top = 20)
 
-        text("CHANCHAL", 16f)
-        text(if (helpOpen) "How to use" else if (settingsOpen) "Settings" else listOf("Protection is OFF", "Protection is ON",
-            "Alert in 10 seconds", "Sharing your location")[shown], 28f)
+        add(ImageView(this).apply { setImageResource(R.drawable.logo) }, dp(72), 0, dp(72))
+        text("Chanchal", 18f, rose, true)
+        text(if (helpOpen) "How it works" else if (settingsOpen) "Set up once" else listOf("Protection is off",
+            "You’re protected", "Sending alert in 10 seconds", "Sharing your location")[shown], 28f,
+            if (!settingsOpen && !helpOpen && shown == GuardService.ARMED) leaf else ink, true, 16)
+        if (!settingsOpen && !helpOpen && saved("note").isNotEmpty()) add(TextView(this).apply {
+            text = "“" + saved("note") + "”"; textSize = 17f; setTextColor(ink); gravity = android.view.Gravity.CENTER
+            background = round(blush, 20); setPadding(dp(20), dp(16), dp(20), dp(16))
+        }, top = 16)
 
         fun unlock(pin: EditText, real: String, forced: String) {
             val typed = pin.text.toString()
@@ -91,7 +124,7 @@ open class MainActivity : Activity() {
 
         fun turnOn() {
             if (allowed()) send("ARM")
-            else requestPermissions(arrayOf(ACCESS_FINE_LOCATION, ACCESS_COARSE_LOCATION, SEND_SMS, POST_NOTIFICATIONS), 1)
+            else askBasic()
         }
 
         if (helpOpen) {
@@ -108,29 +141,11 @@ open class MainActivity : Activity() {
 
                 6. To stop sharing, enter your PIN and tap "I'm safe".
 
-                7. After the phone restarts, open this app and turn it on again.
+                7. After a restart, protection comes back once you unlock the phone.
             """.trimIndent())
             button("Back") { helping = false; render() }
         } else if (settingsOpen) {
-            if (!setUp) steps("""
-                Set up in 5 steps:
-
-                1. Type your contacts' numbers with country code (+91...). Put a comma between them.
-
-                2. Telegram is optional. Leave both Telegram boxes empty to use SMS only.
-
-                3. Choose a PIN. It cancels an alert or turns protection off.
-
-                4. Choose a different duress PIN. Use it if someone forces you to stop. The app looks stopped, but your contacts still get the alert.
-
-                5. Tap "Save and turn on" and allow everything.
-
-                Then in phone settings, set this app's battery use to "Unrestricted" and choose a SIM for SMS.
-
-                If SMS is blocked: Settings > Apps > CHANCHAL > menu > Allow restricted settings.
-
-                Remember step 4. It is shown only this time.
-            """.trimIndent())
+            if (!setUp) steps("The PIN stops an alert. The duress PIN looks like it stops, but still alerts your people. Remember both.")
             val phones = field("Phone numbers, comma separated", saved("phones"), InputType.TYPE_CLASS_PHONE)
             phones.keyListener = android.text.method.DigitsKeyListener.getInstance("0123456789+-,; ()")
             val token = field("Telegram bot token (optional)", saved("token"))
@@ -138,7 +153,8 @@ open class MainActivity : Activity() {
             val pin = field(if (setUp) "Current PIN" else "PIN (4 digits or more)", "", secret)
             val newPin = if (setUp) field("New PIN (blank keeps current)", "", secret) else null
             val duress = field("Duress PIN (different from PIN)", saved("duress"), secret)
-            button("Save and turn on") {
+            val note = field("A note to see every day (optional)", saved("note"))
+            button("Save and turn on", rose) {
                 val typed = pin.text.toString()
                 val next = newPin?.text?.toString()?.ifEmpty { typed } ?: typed
                 val forced = duress.text.toString()
@@ -151,7 +167,8 @@ open class MainActivity : Activity() {
                     prefs.edit().putString("pin", next).putString("duress", forced)
                         .putString("phones", numbers.joinToString(","))
                         .putString("token", token.text.toString().trim())
-                        .putString("chat", chat.text.toString().trim()).apply()
+                        .putString("chat", chat.text.toString().trim())
+                        .putString("note", note.text.toString().trim()).apply()
                     editing = false
                     turnOn()
                     render()
@@ -159,41 +176,51 @@ open class MainActivity : Activity() {
             }
             if (setUp) button("Back") { editing = false; render() }
         } else {
+            if (!busy) add(Button(this).apply {
+                text = "SOS"; textSize = 40f; setTextColor(Color.WHITE); stateListAnimator = null
+                background = round(rose, 100).apply { setStroke(dp(12), blush) }
+                setOnClickListener { if (allowed()) send("TRIGGER") else askBasic() }
+            }, dp(184), 24, dp(184))
             val pin = field("Enter PIN", "", secret)
-            if (busy) button("I'm safe") { unlock(pin, "SAFE", "DURESS") }
+            if (busy) button("I’m safe", leaf) { unlock(pin, "SAFE", "DURESS") }
             else {
                 if (shown == GuardService.ARMED) button("Turn off") { unlock(pin, "OFF", "DURESS_OFF") }
-                else button("Turn on") {
+                else button("Turn on", leaf) {
                     val typed = pin.text.toString()
                     if (typed.isNotEmpty() && typed == saved("pin")) turnOn()
                     else if (GuardService.covert && typed == saved("duress")) send("DURESS")
                     else toast("Wrong PIN")
                     pin.setText("")
                 }
-                if (allowed()) button("SOS", red) { send("TRIGGER") }
-                else button("Allow location and SMS") {
-                    startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                        android.net.Uri.parse("package:$packageName")))
-                }
-                button("How to use") { helping = true; render() }
+                button("How it works") { helping = true; render() }
                 button("Settings") { editing = true; render() }
             }
         }
-        if (!busy) {
+        if (!busy && !settingsOpen && !helpOpen) {
             val notes = getSystemService(android.app.NotificationManager::class.java)
-            fun settings(label: String, action: String) = button(label) {
-                startActivity(Intent(action).putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, packageName)
-                    .apply { if (action.endsWith("FULL_SCREEN_INTENT")) data = android.net.Uri.parse("package:$packageName") })
-            }
-            if (!notes.areNotificationsEnabled())
-                settings("Allow notifications", android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+            fun open(action: String, own: Boolean = true) = startActivity(Intent(action).apply {
+                if (own) data = packageUri() })
+            fun fix(label: String, f: () -> Unit) = button("Fix: $label", ink, f)
+            if (!allowed()) fix("allow location and SMS") { open(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS) }
+            else if (!always()) fix("allow location all the time") { askAlways() }
+            if (!getSystemService(android.location.LocationManager::class.java).isLocationEnabled)
+                fix("turn on phone location") { open(android.provider.Settings.ACTION_LOCATION_SOURCE_SETTINGS, false) }
+            if (!unrestricted()) fix("let it run in the background") { askBattery() }
+            if (!notes.areNotificationsEnabled()) fix("allow notifications") {
+                startActivity(Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                    .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, packageName)) }
             if (Build.VERSION.SDK_INT >= 34 && !notes.canUseFullScreenIntent())
-                settings("Allow lock screen alert", android.provider.Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT)
+                fix("allow lock screen alert") { open(android.provider.Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT) }
         }
-        setContentView(ScrollView(this).apply { addView(box) })
+        setContentView(ScrollView(this).apply { setBackgroundColor(bg); addView(box) })
     }
 
     override fun onRequestPermissionsResult(code: Int, p: Array<out String>, r: IntArray) {
-        if (allowed()) send("ARM") else toast("Location and SMS permissions are needed")
+        if (code == 2) askBattery()
+        else if (!allowed()) toast("Location and SMS permissions are needed")
+        else {
+            if (prefs.contains("pin")) send("ARM")
+            if (!always()) askAlways() else askBattery()
+        }
     }
 }

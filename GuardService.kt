@@ -66,7 +66,7 @@ class GuardService : Service(), SensorEventListener {
         val target = if (channel == "alert") AlarmActivity::class.java else MainActivity::class.java
         val open = PendingIntent.getActivity(this, 0, Intent(this, target), PendingIntent.FLAG_IMMUTABLE)
         val b = Notification.Builder(this, channel).setContentTitle(title)
-            .setSmallIcon(android.R.drawable.ic_dialog_alert).setContentIntent(open).setOngoing(true)
+            .setSmallIcon(R.drawable.logo_fg).setContentIntent(open).setOngoing(true)
         if (channel == "alert") b.setFullScreenIntent(open, true).setCategory(Notification.CATEGORY_ALARM)
         return b.build()
     }
@@ -82,7 +82,7 @@ class GuardService : Service(), SensorEventListener {
             "SAFE" -> safe()
             "DURESS" -> { arm(); duress(false) }
             "DURESS_OFF" -> { arm(); duress(true) }
-            "OFF" -> { if (covert || state == ALERT) safe(); state = OFF; stopSelf() }
+            "OFF" -> { if (covert || state == ALERT) safe(); state = OFF; prefs.edit().putBoolean("on", false).apply(); stopSelf() }
             "ARM" -> { if (covert) safe(); arm() }
             else -> arm() // restarted by Android
         }
@@ -92,6 +92,7 @@ class GuardService : Service(), SensorEventListener {
     private fun arm() {
         if (state != OFF) return
         state = ARMED
+        prefs.edit().putBoolean("on", true).apply()
         wake = getSystemService(PowerManager::class.java)
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "safety:guard").apply { acquire() }
         sensors.registerListener(this, sensors.getDefaultSensor(Sensor.TYPE_ACCELEROMETER), SensorManager.SENSOR_DELAY_GAME)
@@ -174,6 +175,8 @@ class GuardService : Service(), SensorEventListener {
     }
 
     private val onLocation = LocationListener { l ->
+        val old = last
+        if (old != null && l.time - old.time < 30_000 && l.accuracy > old.accuracy * 2) return@LocationListener
         last = l
         if (needFreshSms) { needFreshSms = false; sms("Current location: ${link(l)}") }
         val at = arrayOf("latitude" to "${l.latitude}", "longitude" to "${l.longitude}")
@@ -181,10 +184,15 @@ class GuardService : Service(), SensorEventListener {
         else telegram("editMessageLiveLocation", *at, "message_id" to "$liveId")
     }
 
+    private val noFix = Runnable {
+        if (needFreshSms && last == null)
+            sms("Still no location from my phone. It may be switched off or blocked indoors. Please get help to me.")
+    }
+
     private val expire = Runnable {
         val off = fakeOff
         stopSharing()
-        if (off) { state = OFF; stopSelf() } // keep what the screen showed
+        if (off) { state = OFF; prefs.edit().putBoolean("on", false).apply(); stopSelf() } // keep what the screen showed
     }
 
     // every 10 min for the first hour, then every 30 min, to stay under daily SMS limits
@@ -199,17 +207,19 @@ class GuardService : Service(), SensorEventListener {
 
     private fun share() {
         state = ALERT
-        try {
-            for (p in listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER))
-                if (gps.allProviders.contains(p)) gps.requestLocationUpdates(p, 15_000L, 0f, onLocation, Looper.getMainLooper())
-        } catch (e: SecurityException) {}
+        val providers = mutableListOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)
+        if (Build.VERSION.SDK_INT >= 31) providers.add(0, LocationManager.FUSED_PROVIDER)
+        for (p in providers) try {
+            if (gps.allProviders.contains(p)) gps.requestLocationUpdates(p, 15_000L, 0f, onLocation, Looper.getMainLooper())
+        } catch (e: Exception) {}
+        handler.postDelayed(noFix, 90_000L)
         handler.postDelayed(update, gap())
         handler.postDelayed(expire, prefs.getLong("until", 0) - System.currentTimeMillis())
     }
 
     private fun stopSharing() {
         gps.removeUpdates(onLocation); handler.removeCallbacks(expire)
-        handler.removeCallbacks(update); handler.removeCallbacksAndMessages(retry); gen++
+        handler.removeCallbacks(update); handler.removeCallbacks(noFix); handler.removeCallbacksAndMessages(retry); gen++
         covert = false; fakeOff = false
         net.execute {
             if (liveId != 0L) post("stopMessageLiveLocation", arrayOf("message_id" to "$liveId"))

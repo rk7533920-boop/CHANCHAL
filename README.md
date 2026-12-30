@@ -15,12 +15,12 @@ Drop or shake the phone, or press SOS: 10 s countdown, then SMS + 8 h Telegram l
 - Install the APK. If SMS is blocked: Settings > Apps > CHANCHAL > menu > Allow restricted settings.
 - Enter numbers with country code, token, chat ID and a PIN. Allow all permissions.
 - Set app battery use to Unrestricted and choose a default SIM for SMS.
-- Open the app and turn it on again after every restart.
-- A new build may need the old app uninstalled first (settings are lost).
+- Choose "Allow all the time" for location. Protection then returns after a restart, once unlocked.
+- Uninstall the old v1.4 once before installing 2.0. Later builds update in place.
+- Keep the GitHub repo private: it holds the signing key.
 
 Never commit the token or phone numbers.
 
 ## v1.1
 - Set a duress PIN. It looks like cancel/turn off but alerts silently. Real PIN + "Turn off", "Turn on" or "Save and turn on" ends it.
 - Keep her out of the Telegram group. Sent SMS still show in her messaging app.
-- After a reboot, unlock and tap the reminder.

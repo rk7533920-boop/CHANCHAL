@@ -19,6 +19,8 @@ class GuardService : Service(), SensorEventListener {
         @Volatile var state = OFF
         @Volatile var covert = false // duress: alert runs but the app looks normal
         @Volatile var fakeOff = false
+        @Volatile var endsAt = 0L
+        const val WAIT = 30_000L
         const val EIGHT_HOURS = 8 * 60 * 60 * 1000L
     }
 
@@ -29,13 +31,9 @@ class GuardService : Service(), SensorEventListener {
     private val gps by lazy { getSystemService(LocationManager::class.java) }
     private val notes by lazy { getSystemService(NotificationManager::class.java) }
     private var wake: PowerManager.WakeLock? = null
-    private var ringtone: Ringtone? = null
-
+    
     private var fallStart = 0L
     private var fellAt = -10000L
-    private var lastSpike = 0L
-    private var firstSpike = 0L
-    private var spikes = 0
     private var needFreshSms = false
     private var pending = false // first alert waits up to 10 s for a fresh location
     private val first = Runnable { if (pending) { pending = false; warn(); needFreshSms = last == null } }
@@ -71,15 +69,18 @@ class GuardService : Service(), SensorEventListener {
         registerReceiver(sent, IntentFilter("app.safety.SENT"), Context.RECEIVER_NOT_EXPORTED)
         registerReceiver(power, IntentFilter(Intent.ACTION_SCREEN_ON).apply { addAction(Intent.ACTION_SCREEN_OFF) })
         notes.createNotificationChannel(NotificationChannel("on", "Protection", NotificationManager.IMPORTANCE_LOW))
-        notes.createNotificationChannel(NotificationChannel("alert", "Alert", NotificationManager.IMPORTANCE_HIGH))
+        notes.createNotificationChannel(NotificationChannel("quiet", "Quiet alert", NotificationManager.IMPORTANCE_HIGH)
+            .apply { setSound(null, null); enableVibration(false) })
     }
 
     private fun note(channel: String, title: String): Notification {
-        val target = if (channel == "alert") AlarmActivity::class.java else MainActivity::class.java
+        val target = if (channel == "quiet") AlarmActivity::class.java else MainActivity::class.java
         val open = PendingIntent.getActivity(this, 0, Intent(this, target), PendingIntent.FLAG_IMMUTABLE)
         val b = Notification.Builder(this, channel).setContentTitle(title)
-            .setSmallIcon(R.drawable.logo_fg).setContentIntent(open).setOngoing(true)
-        if (channel == "alert") b.setFullScreenIntent(open, true).setCategory(Notification.CATEGORY_ALARM)
+            .setSmallIcon(if (channel == "quiet") android.R.drawable.ic_lock_idle_alarm else R.drawable.logo_fg).setContentIntent(open).setOngoing(true)
+        if (channel == "quiet") b.setFullScreenIntent(open, true).setCategory(Notification.CATEGORY_ALARM)
+        if (state == COUNTDOWN && channel == "quiet") b.setWhen(System.currentTimeMillis() + WAIT)
+            .setShowWhen(true).setUsesChronometer(true).setChronometerCountDown(true)
         return b.build()
     }
 
@@ -122,14 +123,7 @@ class GuardService : Service(), SensorEventListener {
         val t = SystemClock.elapsedRealtime()
         if (m < 3f) { if (fallStart == 0L) fallStart = t }
         else { if (fallStart > 0 && t - fallStart > 200) fellAt = t; fallStart = 0 }
-        if (m > 25f) {
-            if (t - fellAt < 1000) { fellAt = -10000; countdown(); return } // fall, then impact
-            if (t - lastSpike > 200) { // five hard shakes within 3 s
-                if (t - firstSpike > 3000) { firstSpike = t; spikes = 0 }
-                lastSpike = t
-                if (++spikes >= 5) { spikes = 0; countdown() }
-            }
-        }
+        if (m > 25f && t - fellAt < 1000) { fellAt = -10000; countdown() } // fall, then impact
     }
 
     override fun onAccuracyChanged(s: Sensor?, a: Int) {}
@@ -139,18 +133,19 @@ class GuardService : Service(), SensorEventListener {
     private fun countdown() {
         if (state != ARMED) return
         state = COUNTDOWN
-        notes.notify(2, note("alert", "Sending alert in 10 seconds. Open to cancel."))
-        ringtone = RingtoneManager.getRingtone(this, RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM))?.apply {
-            audioAttributes = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM).build()
-            play()
-        }
-        getSystemService(Vibrator::class.java).vibrate(VibrationEffect.createWaveform(longArrayOf(0, 500, 300), 0))
-        handler.postDelayed(fire, 10_000)
+        endsAt = SystemClock.elapsedRealtime() + WAIT
+        notes.notify(2, note("quiet", "Timer"))
+        try { // alarm stream, so it also sounds on silent
+            val tone = ToneGenerator(AudioManager.STREAM_ALARM, 50)
+            tone.startTone(ToneGenerator.TONE_PROP_BEEP2, 400)
+            handler.postDelayed({ tone.release() }, 800)
+        } catch (e: RuntimeException) {}
+        getSystemService(Vibrator::class.java).vibrate(VibrationEffect.createWaveform(longArrayOf(0, 100, 100, 100, 100, 600), -1),
+            AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM).build())
+        handler.postDelayed(fire, WAIT)
     }
 
-    private fun quiet() {
-        ringtone?.stop(); getSystemService(Vibrator::class.java).cancel(); notes.cancel(2)
-    }
+    private fun quiet() { notes.cancel(2) }
 
     private fun link(l: Location) = "https://maps.google.com/?q=${l.latitude},${l.longitude}"
 

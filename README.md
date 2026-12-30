@@ -1,5 +1,5 @@
 # CHANCHAL
-Drop or shake the phone, or press SOS: 10 s countdown, then SMS + 8 h Telegram live location.
+Drop the phone, press the power button 5 times, or press SOS: 30 s countdown, then SMS + 8 h Telegram live location.
 
 ## Build
 1. Upload all files except `build.yml` to a new GitHub repo.

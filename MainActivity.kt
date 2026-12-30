@@ -19,9 +19,12 @@ open class MainActivity : Activity() {
     private var shown = -1
     private var editing = false
     private var helping = false
+    private var clock: TextView? = null
+    private var timing = false
+    private fun left() = ((GuardService.endsAt - SystemClock.elapsedRealtime() + 999) / 1000).coerceAtLeast(0).toString()
     private val prefs by lazy { getSharedPreferences("s", MODE_PRIVATE) }
     private val tick = object : Runnable {
-        override fun run() { if (shown != visible()) render(); handler.postDelayed(this, 500) }
+        override fun run() { if (shown != visible()) render(); clock?.text = left(); handler.postDelayed(this, 500) }
     }
 
     private fun visible() = if (!GuardService.covert) GuardService.state
@@ -84,7 +87,9 @@ open class MainActivity : Activity() {
 
     private fun render() {
         shown = visible()
-        if (this is AlarmActivity && shown < GuardService.COUNTDOWN) { finish(); return }
+        if (this is AlarmActivity && shown != GuardService.COUNTDOWN) { finish(); return }
+        // leave the screen when the timer ends or is stopped, so the app is not shown
+        if (timing && shown != GuardService.COUNTDOWN) { timing = false; moveTaskToBack(true) }
         val busy = shown >= GuardService.COUNTDOWN
 
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(24), dp(32), dp(24), dp(32)) }
@@ -115,8 +120,9 @@ open class MainActivity : Activity() {
         add(ImageView(this).apply { setImageResource(R.drawable.logo) }, dp(72), 0, dp(72))
         text("Chanchal", 18f, rose, true)
         text(if (helpOpen) "How it works" else if (settingsOpen) "Set up once" else listOf("Protection is off",
-            "You’re protected", "Sending alert in 10 seconds", "Sharing your location")[shown], 28f,
+            "You’re protected", "Timer", "Sharing your location")[shown], 28f,
             if (!settingsOpen && !helpOpen && shown == GuardService.ARMED) leaf else ink, true, 16)
+        clock = null
         if (!settingsOpen && !helpOpen) text("Please Be safe ❤️", 18f, rose, top = 12)
 
         // duress PIN first; otherwise the phone lock, or the app PIN if the phone has no lock
@@ -131,6 +137,19 @@ open class MainActivity : Activity() {
             }
         }
 
+        if (shown == GuardService.COUNTDOWN) { // looks like an ordinary timer
+            timing = true
+            box.removeAllViews(); box.gravity = android.view.Gravity.CENTER
+            clock = TextView(this).apply {
+                text = left(); textSize = 96f; setTextColor(ink); gravity = android.view.Gravity.CENTER }.also { add(it) }
+            val code = EditText(this).apply {
+                hint = "Code"; inputType = secret; gravity = android.view.Gravity.CENTER }
+            add(code, dp(56), 32)
+            button("Stop") { unlock(code, "DURESS") { send("SAFE") } }
+            setContentView(ScrollView(this).apply { isFillViewport = true; setBackgroundColor(bg); addView(box) })
+            return
+        }
+
         fun turnOn() {
             if (allowed()) send("ARM")
             else askBasic()
@@ -140,13 +159,13 @@ open class MainActivity : Activity() {
             steps("""
                 1. Tap "Turn on". The screen must say "You’re protected".
 
-                2. To start an alert: tap SOS, press the power button 5 times quickly, drop the phone or shake it hard 5 times.
+                2. To start an alert: tap SOS, press the power button 5 times quickly, or drop the phone.
 
-                3. You have 10 seconds to tap "I’m safe" and enter your phone lock code (or your app PIN if the phone has no lock). Then nothing is sent.
+                3. A plain timer counts down from 30, with a double beep and buzz. To stop it, tap "Stop" and enter your phone lock code (or your app PIN if the phone has no lock). Then nothing is sent.
 
                 4. Otherwise your contacts get your location by SMS, with updates for 8 hours. Live location needs Telegram.
 
-                5. To stop, tap "I’m safe" again. No SMS is sent, so call your contacts yourself.
+                5. To stop sharing, open the app and tap "I’m safe". No SMS is sent, so call your contacts yourself.
 
                 What is the duress PIN?
                 Use it if someone forces you to stop the alert. Type it in the PIN box and tap the button. The app looks stopped, but your contacts are secretly told you are in danger. Do not use your phone lock code then.

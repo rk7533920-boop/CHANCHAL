@@ -6,6 +6,8 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.graphics.Color
+import android.hardware.biometrics.BiometricManager
+import android.hardware.biometrics.BiometricPrompt
 import android.os.*
 import android.text.InputType
 import android.widget.*
@@ -29,7 +31,7 @@ open class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        if (!editing && prefs.contains("pin")) shown = -1 // keep half-typed settings
+        if (!editing && prefs.contains("duress")) shown = -1 // keep half-typed settings
         handler.post(tick)
         // service was killed: restore it without ending a silent alert
         if (prefs.getBoolean("on", false) && GuardService.state == GuardService.OFF && allowed()) send("RESTORE")
@@ -73,6 +75,13 @@ open class MainActivity : Activity() {
     private fun allowed() = listOf(ACCESS_FINE_LOCATION, SEND_SMS)
         .all { checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }
 
+    private fun locked() = getSystemService(android.app.KeyguardManager::class.java).isDeviceSecure
+    private fun phoneLock(ok: () -> Unit) = BiometricPrompt.Builder(this).setTitle("Enter your phone lock code")
+        .setAllowedAuthenticators(BiometricManager.Authenticators.DEVICE_CREDENTIAL).build()
+        .authenticate(CancellationSignal(), mainExecutor, object : BiometricPrompt.AuthenticationCallback() {
+            override fun onAuthenticationSucceeded(r: BiometricPrompt.AuthenticationResult?) { ok() }
+        })
+
     private fun render() {
         shown = visible()
         if (this is AlarmActivity && shown < GuardService.COUNTDOWN) { finish(); return }
@@ -96,7 +105,8 @@ open class MainActivity : Activity() {
             background = round(color ?: blush, 28); setTextColor(if (color != null) Color.WHITE else ink)
         }, dp(56))
         val secret = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
-        val setUp = prefs.contains("pin")
+        val secure = locked()
+        val setUp = prefs.contains("duress") && (secure || saved("pin").isNotEmpty() || busy)
         if (busy) helping = false
         val helpOpen = helping && setUp
         val settingsOpen = !busy && !helpOpen && (editing || !setUp)
@@ -107,19 +117,18 @@ open class MainActivity : Activity() {
         text(if (helpOpen) "How it works" else if (settingsOpen) "Set up once" else listOf("Protection is off",
             "You’re protected", "Sending alert in 10 seconds", "Sharing your location")[shown], 28f,
             if (!settingsOpen && !helpOpen && shown == GuardService.ARMED) leaf else ink, true, 16)
-        if (!settingsOpen && !helpOpen && saved("note").isNotEmpty()) add(TextView(this).apply {
-            text = "“" + saved("note") + "”"; textSize = 17f; setTextColor(ink); gravity = android.view.Gravity.CENTER
-            background = round(blush, 20); setPadding(dp(20), dp(16), dp(20), dp(16))
-        }, top = 16)
+        if (!settingsOpen && !helpOpen) text("Please Be safe ❤️", 18f, rose, top = 12)
 
-        fun unlock(pin: EditText, real: String, forced: String) {
+        // duress PIN first; otherwise the phone lock, or the app PIN if the phone has no lock
+        fun unlock(pin: EditText, forced: String, real: () -> Unit) {
             val typed = pin.text.toString()
+            pin.setText("")
             when {
-                typed.isNotEmpty() && typed == saved("pin") -> send(real)
                 typed.isNotEmpty() && typed == saved("duress") -> send(forced)
+                typed.isEmpty() && secure -> phoneLock(real)
+                !secure && typed == saved("pin") -> real()
                 else -> toast("Wrong PIN")
             }
-            pin.setText("")
         }
 
         fun turnOn() {
@@ -129,46 +138,48 @@ open class MainActivity : Activity() {
 
         if (helpOpen) {
             steps("""
-                1. Tap "Turn on". The screen must say "Protection is ON".
+                1. Tap "Turn on". The screen must say "You’re protected".
 
-                2. In danger, tap the red SOS button.
+                2. To start an alert: tap SOS, press the power button 5 times quickly, drop the phone or shake it hard 5 times.
 
-                3. A drop, or 5 hard shakes, also starts the alert while protection is ON.
+                3. You have 10 seconds to tap "I’m safe" and enter your phone lock code (or your app PIN if the phone has no lock). Then nothing is sent.
 
-                4. You get 10 seconds. To cancel, enter your PIN and tap "I'm safe".
+                4. Otherwise your contacts get your location by SMS, with updates for 8 hours. Live location needs Telegram.
 
-                5. After 10 seconds your contacts get your location. It is shared for 8 hours.
+                5. To stop, tap "I’m safe" again. No SMS is sent, so call your contacts yourself.
 
-                6. To stop sharing, enter your PIN and tap "I'm safe".
-
-                7. After a restart, protection comes back once you unlock the phone.
+                What is the duress PIN?
+                Use it if someone forces you to stop the alert. Type it in the PIN box and tap the button. The app looks stopped, but your contacts are secretly told you are in danger. Do not use your phone lock code then.
             """.trimIndent())
             button("Back") { helping = false; render() }
         } else if (settingsOpen) {
-            if (!setUp) steps("The PIN stops an alert. The duress PIN looks like it stops, but still alerts your people. Remember both.")
-            val phones = field("Phone numbers, comma separated", saved("phones"), InputType.TYPE_CLASS_PHONE)
+            val phones = field("Who should get the alert? 10-digit mobile numbers, comma between",
+                saved("phones").replace("+91", "").replace(",", ", "), InputType.TYPE_CLASS_PHONE)
             phones.keyListener = android.text.method.DigitsKeyListener.getInstance("0123456789+-,; ()")
-            val token = field("Telegram bot token (optional)", saved("token"))
-            val chat = field("Telegram group chat ID (optional)", saved("chat"))
-            val pin = field(if (setUp) "Current PIN" else "PIN (4 digits or more)", "", secret)
-            val newPin = if (setUp) field("New PIN (blank keeps current)", "", secret) else null
-            val duress = field("Duress PIN (different from PIN)", saved("duress"), secret)
-            val note = field("A note to see every day (optional)", saved("note"))
+            val pin = if (secure) null else field(if (saved("pin").isEmpty())
+                "Your phone has no lock. Make a PIN to stop alerts" else "PIN to stop alerts (empty keeps it)", "", secret)
+            val duress = field(if (saved("duress").isEmpty()) "Duress PIN: a secret code for when you are forced to stop. Not your phone lock code"
+                else "Duress PIN (empty keeps it)", "", secret)
+            val extra = mutableListOf<android.view.View>()
+            button("Live location with Telegram (optional)") { extra.forEach { it.visibility = android.view.View.VISIBLE } }
+            val start = box.childCount
+            val token = field("Telegram bot token", saved("token"))
+            val chat = field("Telegram group chat ID", saved("chat"))
+            for (n in start until box.childCount) extra.add(box.getChildAt(n).apply { visibility = android.view.View.GONE })
             button("Save and turn on", rose) {
-                val typed = pin.text.toString()
-                val next = newPin?.text?.toString()?.ifEmpty { typed } ?: typed
-                val forced = duress.text.toString()
-                val numbers = phones.text.split(',', ';').map { it.trim() }.filter { it.isNotEmpty() }
-                if (numbers.isEmpty() || numbers.any { n -> n.count { it.isDigit() } < 3 }) toast("Enter at least one phone number")
-                else if (setUp && typed != saved("pin")) toast("Wrong PIN")
-                else if (next.length < 4) toast("PIN needs 4 digits or more")
-                else if (forced.length < 4 || forced == next) toast("Set a different duress PIN of 4 digits or more")
+                val numbers = phones.text.split(',', ';').map { it.filter(Char::isDigit) }.filter { it.isNotEmpty() }.map {
+                    if (it.length == 11 && it.startsWith("0")) it.drop(1)
+                    else if (it.length == 12 && it.startsWith("91")) it.drop(2) else it }
+                val own = pin?.text?.toString()?.ifEmpty { saved("pin") } ?: saved("pin")
+                val forced = duress.text.toString().ifEmpty { saved("duress") }
+                if (numbers.isEmpty() || numbers.any { it.length != 10 || it[0] !in '6'..'9' }) toast("Enter 10-digit mobile numbers")
+                else if (!secure && own.length < 4) toast("PIN needs 4 digits or more")
+                else if (forced.length < 4 || (!secure && forced == own)) toast("Duress PIN needs 4 digits or more, different from your PIN")
                 else {
-                    prefs.edit().putString("pin", next).putString("duress", forced)
-                        .putString("phones", numbers.joinToString(","))
+                    prefs.edit().putString("pin", own).putString("duress", forced)
+                        .putString("phones", numbers.joinToString(",") { "+91$it" })
                         .putString("token", token.text.toString().trim())
-                        .putString("chat", chat.text.toString().trim())
-                        .putString("note", note.text.toString().trim()).apply()
+                        .putString("chat", chat.text.toString().trim()).remove("note").apply()
                     editing = false
                     turnOn()
                     render()
@@ -181,19 +192,13 @@ open class MainActivity : Activity() {
                 background = round(rose, 100).apply { setStroke(dp(12), blush) }
                 setOnClickListener { if (allowed()) send("TRIGGER") else askBasic() }
             }, dp(184), 24, dp(184))
-            val pin = field("Enter PIN", "", secret)
-            if (busy) button("I’m safe", leaf) { unlock(pin, "SAFE", "DURESS") }
+            val pin = field(if (secure) "PIN (leave empty to use phone lock)" else "Enter PIN", "", secret)
+            if (busy) button("I’m safe", leaf) { unlock(pin, "DURESS") { send("SAFE") } }
             else {
-                if (shown == GuardService.ARMED) button("Turn off") { unlock(pin, "OFF", "DURESS_OFF") }
-                else button("Turn on", leaf) {
-                    val typed = pin.text.toString()
-                    if (typed.isNotEmpty() && typed == saved("pin")) turnOn()
-                    else if (GuardService.covert && typed == saved("duress")) send("DURESS")
-                    else toast("Wrong PIN")
-                    pin.setText("")
-                }
+                if (shown == GuardService.ARMED) button("Turn off") { unlock(pin, "DURESS_OFF") { send("OFF") } }
+                else button("Turn on", leaf) { unlock(pin, "DURESS") { turnOn() } }
                 button("How it works") { helping = true; render() }
-                button("Settings") { editing = true; render() }
+                button("Settings") { unlock(pin, "DURESS") { editing = true; render() } }
             }
         }
         if (!busy && !settingsOpen && !helpOpen) {
@@ -219,7 +224,7 @@ open class MainActivity : Activity() {
         if (code == 2) askBattery()
         else if (!allowed()) toast("Location and SMS permissions are needed")
         else {
-            if (prefs.contains("pin")) send("ARM")
+            if (prefs.contains("duress")) send("ARM")
             if (!always()) askAlways() else askBattery()
         }
     }

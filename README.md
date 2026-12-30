@@ -13,7 +13,7 @@ Drop or shake the phone, or press SOS: 10 s countdown, then SMS + 8 h Telegram l
 
 ## Phone
 - Install the APK. If SMS is blocked: Settings > Apps > CHANCHAL > menu > Allow restricted settings.
-- Enter numbers with country code, token, chat ID and a PIN. Allow all permissions.
+- Enter 10-digit Indian mobile numbers and a duress PIN. Allow all permissions.
 - Set app battery use to Unrestricted and choose a default SIM for SMS.
 - Choose "Allow all the time" for location. Protection then returns after a restart, once unlocked.
 - Uninstall the old v1.4 once before installing 2.0. Later builds update in place.

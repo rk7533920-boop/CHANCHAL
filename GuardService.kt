@@ -37,6 +37,17 @@ class GuardService : Service(), SensorEventListener {
     private var firstSpike = 0L
     private var spikes = 0
     private var needFreshSms = false
+    private var pending = false // first alert waits up to 10 s for a fresh location
+    private val first = Runnable { if (pending) { pending = false; warn(); needFreshSms = last == null } }
+    private val presses = ArrayDeque<Long>()
+    private val power = object : BroadcastReceiver() { // each power press turns the screen on or off
+        override fun onReceive(c: Context, i: Intent) {
+            val t = SystemClock.elapsedRealtime()
+            presses.addLast(t)
+            while (t - presses.first() > 5000) presses.removeFirst()
+            if (presses.size >= 5) { presses.clear(); countdown() }
+        }
+    }
     private var last: Location? = null
     @Volatile private var gen = 0
     private var code = 0
@@ -58,6 +69,7 @@ class GuardService : Service(), SensorEventListener {
     override fun onCreate() {
         super.onCreate()
         registerReceiver(sent, IntentFilter("app.safety.SENT"), Context.RECEIVER_NOT_EXPORTED)
+        registerReceiver(power, IntentFilter(Intent.ACTION_SCREEN_ON).apply { addAction(Intent.ACTION_SCREEN_OFF) })
         notes.createNotificationChannel(NotificationChannel("on", "Protection", NotificationManager.IMPORTANCE_LOW))
         notes.createNotificationChannel(NotificationChannel("alert", "Alert", NotificationManager.IMPORTANCE_HIGH))
     }
@@ -143,7 +155,7 @@ class GuardService : Service(), SensorEventListener {
     private fun link(l: Location) = "https://maps.google.com/?q=${l.latitude},${l.longitude}"
 
     private fun where(l: Location?) = l?.let {
-        "${link(it)} (${(System.currentTimeMillis() - it.time) / 60000} min old)"
+        ((System.currentTimeMillis() - it.time) / 60000).let { age -> link(it) + if (age >= 2) " ($age min old)" else "" }
     } ?: "location not found yet"
 
     private fun warn() {
@@ -158,7 +170,7 @@ class GuardService : Service(), SensorEventListener {
         if (covert) return
         covert = true
         handler.removeCallbacks(fire); quiet()
-        if (state == ALERT) warn() else alert()
+        if (state == ALERT) { if (!pending) warn() } else alert()
         prefs.edit().putBoolean("covert", true).apply()
     }
 
@@ -169,16 +181,18 @@ class GuardService : Service(), SensorEventListener {
         last = try {
             gps.getProviders(true).mapNotNull { gps.getLastKnownLocation(it) }.maxByOrNull { it.time }
         } catch (e: SecurityException) { null }
-        warn()
-        needFreshSms = true
+        pending = true
+        needFreshSms = false
         share()
+        handler.postDelayed(first, 10_000)
     }
 
     private val onLocation = LocationListener { l ->
         val old = last
         if (old != null && l.time - old.time < 30_000 && l.accuracy > old.accuracy * 2) return@LocationListener
         last = l
-        if (needFreshSms) { needFreshSms = false; sms("Current location: ${link(l)}") }
+        if (pending) { handler.removeCallbacks(first); first.run() }
+        else if (needFreshSms) { needFreshSms = false; sms("Current location: ${link(l)}") }
         val at = arrayOf("latitude" to "${l.latitude}", "longitude" to "${l.longitude}")
         if (liveId == 0L) telegram("sendLocation", *at, "live_period" to "28800")
         else telegram("editMessageLiveLocation", *at, "message_id" to "$liveId")
@@ -195,8 +209,8 @@ class GuardService : Service(), SensorEventListener {
         if (off) { state = OFF; prefs.edit().putBoolean("on", false).apply(); stopSelf() } // keep what the screen showed
     }
 
-    // every 10 min for the first hour, then every 30 min, to stay under daily SMS limits
-    private fun gap() = if (prefs.getLong("until", 0) - System.currentTimeMillis() > EIGHT_HOURS - 3_600_000L) 600_000L else 1_800_000L
+    // every 5 min for the first hour, then every 30 min, to stay under daily SMS limits
+    private fun gap() = if (prefs.getLong("until", 0) - System.currentTimeMillis() > EIGHT_HOURS - 3_600_000L) 300_000L else 1_800_000L
 
     private val update = object : Runnable {
         override fun run() {
@@ -219,6 +233,7 @@ class GuardService : Service(), SensorEventListener {
 
     private fun stopSharing() {
         gps.removeUpdates(onLocation); handler.removeCallbacks(expire)
+        handler.removeCallbacks(first); pending = false
         handler.removeCallbacks(update); handler.removeCallbacks(noFix); handler.removeCallbacksAndMessages(retry); gen++
         covert = false; fakeOff = false
         net.execute {
@@ -232,9 +247,9 @@ class GuardService : Service(), SensorEventListener {
     private fun safe() {
         if (state == COUNTDOWN) { handler.removeCallbacks(fire); quiet(); state = ARMED }
         else if (state == ALERT) {
-            stopSharing()
-            val msg = "I'm safe now. Location sharing has stopped."
-            sms(msg); telegram("sendMessage", "text" to msg)
+            val told = !pending
+            stopSharing() // no "safe" SMS
+            if (told) telegram("sendMessage", "text" to "I'm safe now. Location sharing has stopped.")
         }
     }
 
@@ -290,7 +305,7 @@ class GuardService : Service(), SensorEventListener {
         sensors.unregisterListener(this); handler.removeCallbacksAndMessages(null)
         gps.removeUpdates(onLocation); quiet()
         wake?.release()
-        unregisterReceiver(sent)
+        unregisterReceiver(sent); unregisterReceiver(power)
         super.onDestroy()
     }
 }

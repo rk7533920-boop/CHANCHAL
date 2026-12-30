@@ -15,6 +15,9 @@ jobs:
           mv *.kt app/src/main/java/app/safety/
           mv AndroidManifest.xml app/src/main/
           mv app.gradle.kts app/build.gradle.kts
+          mkdir -p app/src/main/res/drawable
+          mv logo.xml logo_fg.xml app/src/main/res/drawable/
+          mv love.keystore app/
       - run: gradle assembleDebug
       - uses: actions/upload-artifact@v4
         with: { name: chanchal-apk, path: app/build/outputs/apk/debug/app-debug.apk }

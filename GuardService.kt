@@ -60,7 +60,8 @@ class GuardService : Service(), SensorEventListener {
     }
 
     private fun later(f: () -> Unit) { handler.postDelayed(Runnable { f() }, retry, 60_000L) }
-    @Volatile private var liveId = 0L
+    @Volatile private var liveKey = ""
+    @Volatile private var pushing = false
 
     override fun onBind(i: Intent?): IBinder? = null
 
@@ -68,6 +69,7 @@ class GuardService : Service(), SensorEventListener {
         super.onCreate()
         registerReceiver(sent, IntentFilter("app.safety.SENT"), Context.RECEIVER_NOT_EXPORTED)
         registerReceiver(power, IntentFilter(Intent.ACTION_SCREEN_ON).apply { addAction(Intent.ACTION_SCREEN_OFF) })
+        prefs.getString("dead", null)?.let { wipe(it) }
         notes.createNotificationChannel(NotificationChannel("on", "Protection", NotificationManager.IMPORTANCE_LOW))
         notes.createNotificationChannel(NotificationChannel("quiet", "Quiet alert", NotificationManager.IMPORTANCE_HIGH)
             .apply { setSound(null, null); enableVibration(false) })
@@ -112,7 +114,7 @@ class GuardService : Service(), SensorEventListener {
         if (prefs.getLong("until", 0) > System.currentTimeMillis()) {
             covert = prefs.getBoolean("covert", false)
             fakeOff = prefs.getBoolean("fakeOff", false)
-            liveId = prefs.getLong("live", 0); share()
+            liveKey = prefs.getString("liveKey", "")!!; share()
         }
     }
 
@@ -156,7 +158,7 @@ class GuardService : Service(), SensorEventListener {
     private fun warn() {
         val msg = (if (covert) "DURESS ALERT: I was forced to cancel. Do NOT call or text me. Call 112. "
             else "EMERGENCY ALERT from CHANCHAL. Please call me. ") + where(last)
-        sms(msg); telegram("sendMessage", "text" to msg)
+        sms(msg + liveLine())
     }
 
     private fun duress(off: Boolean) {
@@ -171,13 +173,15 @@ class GuardService : Service(), SensorEventListener {
 
     private fun alert() {
         quiet()
-        prefs.edit().putLong("until", System.currentTimeMillis() + EIGHT_HOURS).remove("live").apply()
-        liveId = 0
+        prefs.edit().putLong("until", System.currentTimeMillis() + EIGHT_HOURS).apply()
+        liveKey = newKey()
+        prefs.edit().putString("liveKey", liveKey).apply()
         last = try {
             gps.getProviders(true).mapNotNull { gps.getLastKnownLocation(it) }.maxByOrNull { it.time }
         } catch (e: SecurityException) { null }
         pending = true
         needFreshSms = false
+        last?.let(::push)
         share()
         handler.postDelayed(first, 10_000)
     }
@@ -188,9 +192,7 @@ class GuardService : Service(), SensorEventListener {
         last = l
         if (pending) { handler.removeCallbacks(first); first.run() }
         else if (needFreshSms) { needFreshSms = false; sms("Current location: ${link(l)}") }
-        val at = arrayOf("latitude" to "${l.latitude}", "longitude" to "${l.longitude}")
-        if (liveId == 0L) telegram("sendLocation", *at, "live_period" to "28800")
-        else telegram("editMessageLiveLocation", *at, "message_id" to "$liveId")
+        push(l)
     }
 
     private val noFix = Runnable {
@@ -231,20 +233,15 @@ class GuardService : Service(), SensorEventListener {
         handler.removeCallbacks(first); pending = false
         handler.removeCallbacks(update); handler.removeCallbacks(noFix); handler.removeCallbacksAndMessages(retry); gen++
         covert = false; fakeOff = false
-        net.execute {
-            if (liveId != 0L) post("stopMessageLiveLocation", arrayOf("message_id" to "$liveId"))
-            liveId = 0
-        }
-        prefs.edit().remove("until").remove("live").remove("covert").remove("fakeOff").apply()
+        if (liveKey.isNotEmpty()) { prefs.edit().putString("dead", liveKey).apply(); wipe(liveKey); liveKey = "" }
+        prefs.edit().remove("until").remove("liveKey").remove("covert").remove("fakeOff").apply()
         state = ARMED
     }
 
     private fun safe() {
         if (state == COUNTDOWN) { handler.removeCallbacks(fire); quiet(); state = ARMED }
         else if (state == ALERT) {
-            val told = !pending
             stopSharing() // no "safe" SMS
-            if (told) telegram("sendMessage", "text" to "I'm safe now. Location sharing has stopped.")
         }
     }
 
@@ -267,33 +264,37 @@ class GuardService : Service(), SensorEventListener {
         }
     }
 
-    private fun telegram(method: String, vararg args: Pair<String, String>, tries: Int = 0) {
-        if (prefs.getString("token", "").isNullOrEmpty() || prefs.getString("chat", "").isNullOrEmpty()) return
-        val g = gen
+    private fun liveOn() = DB.isNotBlank() && PAGE.isNotBlank()
+    private fun base() = DB.trim().removePrefix("https://").trimEnd('/')
+    private fun liveLine() = if (liveOn() && liveKey.isNotEmpty()) "\nLive map: ${PAGE.trim()}#${base()}/$liveKey" else ""
+    private fun newKey(): String {
+        val r = java.security.SecureRandom()
+        return String(CharArray(20) { "abcdefghijklmnopqrstuvwxyz0123456789"[r.nextInt(36)] })
+    }
+
+    private fun push(l: Location) {
+        if (!liveOn() || liveKey.isEmpty() || pushing) return
+        pushing = true
+        val key = liveKey
+        val body = JSONObject().put("lat", l.latitude).put("lng", l.longitude)
+            .put("at", l.time).put("until", prefs.getLong("until", 0)).toString()
+        net.execute { call("PUT", key, body); pushing = false }
+    }
+
+    private fun wipe(key: String) {
+        if (!liveOn()) return
         net.execute {
-            if (method == "sendLocation" && liveId != 0L) return@execute
-            val reply = post(method, args)
-            if (reply == null) {
-                if (method == "sendMessage" && tries < 30 && g == gen)
-                    later { telegram(method, *args, tries = tries + 1) }
-                return@execute
-            }
-            if (method == "sendLocation") {
-                liveId = JSONObject(reply).getJSONObject("result").getLong("message_id")
-                prefs.edit().putLong("live", liveId).apply()
-            }
+            if (!call("DELETE", key, null)) handler.postDelayed({ wipe(key) }, 60_000L)
+            else if (prefs.getString("dead", "") == key) prefs.edit().remove("dead").apply()
         }
     }
 
-    private fun post(method: String, args: Array<out Pair<String, String>>): String? = try {
-        val body = (args.toList() + ("chat_id" to prefs.getString("chat", "")!!))
-            .joinToString("&") { "${it.first}=${URLEncoder.encode(it.second, "UTF-8")}" }
-        val c = URL("https://api.telegram.org/bot${prefs.getString("token", "")}/$method")
-            .openConnection() as HttpURLConnection
-        c.connectTimeout = 10000; c.readTimeout = 10000; c.doOutput = true
-        c.outputStream.use { it.write(body.toByteArray()) }
-        c.inputStream.bufferedReader().use { it.readText() }
-    } catch (e: Exception) { null }
+    private fun call(method: String, key: String, body: String?): Boolean = try {
+        val c = URL("https://${base()}/live/$key.json").openConnection() as HttpURLConnection
+        c.requestMethod = method; c.connectTimeout = 10000; c.readTimeout = 10000
+        if (body != null) { c.doOutput = true; c.outputStream.use { it.write(body.toByteArray()) } }
+        c.responseCode in 200..299
+    } catch (e: Exception) { false }
 
     override fun onDestroy() {
         state = OFF

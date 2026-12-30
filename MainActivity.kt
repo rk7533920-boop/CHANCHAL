@@ -163,7 +163,7 @@ open class MainActivity : Activity() {
 
                 3. A plain timer counts down from 30, with a double beep and buzz. To stop it, tap "Stop" and enter your phone lock code (or your app PIN if the phone has no lock). Then nothing is sent.
 
-                4. Otherwise your contacts get your location by SMS, with updates for 8 hours. Live location needs Telegram.
+                4. Otherwise your contacts get your location by SMS, with a live map link and updates for 8 hours. The live map needs mobile data or Wi-Fi.
 
                 5. To stop sharing, open the app and tap "I’m safe". No SMS is sent, so call your contacts yourself.
 
@@ -179,12 +179,6 @@ open class MainActivity : Activity() {
                 "Your phone has no lock. Make a PIN to stop alerts" else "PIN to stop alerts (empty keeps it)", "", secret)
             val duress = field(if (saved("duress").isEmpty()) "Duress PIN: a secret code for when you are forced to stop. Not your phone lock code"
                 else "Duress PIN (empty keeps it)", "", secret)
-            val extra = mutableListOf<android.view.View>()
-            button("Live location with Telegram (optional)") { extra.forEach { it.visibility = android.view.View.VISIBLE } }
-            val start = box.childCount
-            val token = field("Telegram bot token", saved("token"))
-            val chat = field("Telegram group chat ID", saved("chat"))
-            for (n in start until box.childCount) extra.add(box.getChildAt(n).apply { visibility = android.view.View.GONE })
             button("Save and turn on", rose) {
                 val numbers = phones.text.split(',', ';').map { it.filter(Char::isDigit) }.filter { it.isNotEmpty() }.map {
                     if (it.length == 11 && it.startsWith("0")) it.drop(1)
@@ -196,9 +190,7 @@ open class MainActivity : Activity() {
                 else if (forced.length < 4 || (!secure && forced == own)) toast("Duress PIN needs 4 digits or more, different from your PIN")
                 else {
                     prefs.edit().putString("pin", own).putString("duress", forced)
-                        .putString("phones", numbers.joinToString(",") { "+91$it" })
-                        .putString("token", token.text.toString().trim())
-                        .putString("chat", chat.text.toString().trim()).remove("note").apply()
+                        .putString("phones", numbers.joinToString(",") { "+91$it" }).remove("note").apply()
                     editing = false
                     turnOn()
                     render()

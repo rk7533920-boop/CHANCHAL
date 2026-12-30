@@ -16,6 +16,7 @@ open class MainActivity : Activity() {
     private val handler = Handler(Looper.getMainLooper())
     private var shown = -1
     private var editing = false
+    private var helping = false
     private val prefs by lazy { getSharedPreferences("s", MODE_PRIVATE) }
     private val tick = object : Runnable {
         override fun run() { if (shown != visible()) render(); handler.postDelayed(this, 500) }
@@ -67,10 +68,15 @@ open class MainActivity : Activity() {
         val secret = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
         val red = Color.rgb(198, 40, 40)
         val setUp = prefs.contains("pin")
-        val settingsOpen = !busy && (editing || !setUp)
+        if (busy) helping = false
+        val helpOpen = helping && setUp
+        val settingsOpen = !busy && !helpOpen && (editing || !setUp)
+        fun steps(s: String) = box.addView(TextView(this).apply {
+            text = s; textSize = 17f; setPadding(0, 0, 0, 32)
+        })
 
         text("CHANCHAL", 16f)
-        text(if (settingsOpen) "Settings" else listOf("Protection is OFF", "Protection is ON",
+        text(if (helpOpen) "How to use" else if (settingsOpen) "Settings" else listOf("Protection is OFF", "Protection is ON",
             "Alert in 10 seconds", "Sharing your location")[shown], 28f)
 
         fun unlock(pin: EditText, real: String, forced: String) {
@@ -88,7 +94,43 @@ open class MainActivity : Activity() {
             else requestPermissions(arrayOf(ACCESS_FINE_LOCATION, ACCESS_COARSE_LOCATION, SEND_SMS, POST_NOTIFICATIONS), 1)
         }
 
-        if (settingsOpen) {
+        if (helpOpen) {
+            steps("""
+                1. Tap "Turn on". The screen must say "Protection is ON".
+
+                2. In danger, tap the red SOS button.
+
+                3. A drop, or 5 hard shakes, also starts the alert while protection is ON.
+
+                4. You get 10 seconds. To cancel, enter your PIN and tap "I'm safe".
+
+                5. After 10 seconds your contacts get your location. It is shared for 8 hours.
+
+                6. To stop sharing, enter your PIN and tap "I'm safe".
+
+                7. After the phone restarts, open this app and turn it on again.
+            """.trimIndent())
+            button("Back") { helping = false; render() }
+        } else if (settingsOpen) {
+            if (!setUp) steps("""
+                Set up in 5 steps:
+
+                1. Type your contacts' numbers with country code (+91...). Put a comma between them.
+
+                2. Telegram is optional. Leave both Telegram boxes empty to use SMS only.
+
+                3. Choose a PIN. It cancels an alert or turns protection off.
+
+                4. Choose a different duress PIN. Use it if someone forces you to stop. The app looks stopped, but your contacts still get the alert.
+
+                5. Tap "Save and turn on" and allow everything.
+
+                Then in phone settings, set this app's battery use to "Unrestricted" and choose a SIM for SMS.
+
+                If SMS is blocked: Settings > Apps > CHANCHAL > menu > Allow restricted settings.
+
+                Remember step 4. It is shown only this time.
+            """.trimIndent())
             val phones = field("Phone numbers, comma separated", saved("phones"), InputType.TYPE_CLASS_PHONE)
             phones.keyListener = android.text.method.DigitsKeyListener.getInstance("0123456789+-,; ()")
             val token = field("Telegram bot token (optional)", saved("token"))
@@ -133,6 +175,7 @@ open class MainActivity : Activity() {
                     startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
                         android.net.Uri.parse("package:$packageName")))
                 }
+                button("How to use") { helping = true; render() }
                 button("Settings") { editing = true; render() }
             }
         }

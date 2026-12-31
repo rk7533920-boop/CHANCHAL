@@ -21,10 +21,13 @@ open class MainActivity : Activity() {
     private var helping = false
     private var clock: TextView? = null
     private var timing = false
+    private var status: TextView? = null
+    private fun smsStatus() = prefs.getString("phones", "")!!.split(",").filter { it.isNotEmpty() }
+        .mapNotNull { n -> prefs.getString("sms$n", null)?.let { "SMS to …${n.takeLast(4)}: $it" } }.joinToString("\n")
     private fun left() = ((GuardService.endsAt - SystemClock.elapsedRealtime() + 999) / 1000).coerceAtLeast(0).toString()
     private val prefs by lazy { getSharedPreferences("s", MODE_PRIVATE) }
     private val tick = object : Runnable {
-        override fun run() { if (shown != visible()) render(); clock?.text = left(); handler.postDelayed(this, 500) }
+        override fun run() { if (shown != visible()) render(); clock?.text = left(); status?.text = smsStatus(); handler.postDelayed(this, 500) }
     }
 
     private fun visible() = if (!GuardService.covert) GuardService.state
@@ -123,6 +126,7 @@ open class MainActivity : Activity() {
             "You’re protected", "Timer", "Sharing your location")[shown], 28f,
             if (!settingsOpen && !helpOpen && shown == GuardService.ARMED) leaf else ink, true, 16)
         clock = null
+        status = null
         if (!settingsOpen && !helpOpen) text("Please Be safe ❤️", 18f, rose, top = 12)
 
         // duress PIN first; otherwise the phone lock, or the app PIN if the phone has no lock
@@ -172,7 +176,7 @@ open class MainActivity : Activity() {
             """.trimIndent())
             button("Back") { helping = false; render() }
         } else if (settingsOpen) {
-            val phones = field("Who should get the alert? 10-digit mobile numbers, comma between",
+            val phones = field("Who should get the alert? Up to 3 mobile numbers (10 digits), comma between",
                 saved("phones").replace("+91", "").replace(",", ", "), InputType.TYPE_CLASS_PHONE)
             phones.keyListener = android.text.method.DigitsKeyListener.getInstance("0123456789+-,; ()")
             val pin = if (secure) null else field(if (saved("pin").isEmpty())
@@ -185,7 +189,7 @@ open class MainActivity : Activity() {
                     else if (it.length == 12 && it.startsWith("91")) it.drop(2) else it }
                 val own = pin?.text?.toString()?.ifEmpty { saved("pin") } ?: saved("pin")
                 val forced = duress.text.toString().ifEmpty { saved("duress") }
-                if (numbers.isEmpty() || numbers.any { it.length != 10 || it[0] !in '6'..'9' }) toast("Enter 10-digit mobile numbers")
+                if (numbers.isEmpty() || numbers.size > 3 || numbers.any { it.length != 10 || it[0] !in '6'..'9' }) toast("Enter 1 to 3 mobile numbers of 10 digits")
                 else if (!secure && own.length < 4) toast("PIN needs 4 digits or more")
                 else if (forced.length < 4 || (!secure && forced == own)) toast("Duress PIN needs 4 digits or more, different from your PIN")
                 else {
@@ -210,7 +214,11 @@ open class MainActivity : Activity() {
                 else button("Turn on", leaf) { unlock(pin, "DURESS") { turnOn() } }
                 button("How it works") { helping = true; render() }
                 button("Settings") { unlock(pin, "DURESS") { editing = true; render() } }
+                if (shown == GuardService.ARMED) button("Send test SMS") { send("TEST"); toast("Sending test SMS") }
             }
+            status = TextView(this).apply {
+                text = smsStatus(); textSize = 14f; setTextColor(ink); gravity = android.view.Gravity.CENTER
+            }.also { add(it) }
         }
         if (!busy && !settingsOpen && !helpOpen) {
             val notes = getSystemService(android.app.NotificationManager::class.java)

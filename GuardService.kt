@@ -36,7 +36,8 @@ class GuardService : Service(), SensorEventListener {
     private var fellAt = -10000L
     private var needFreshSms = false
     private var pending = false // first alert waits up to 10 s for a fresh location
-    private val first = Runnable { if (pending) { pending = false; warn(); needFreshSms = last == null } }
+    private val first = Runnable { if (pending) { pending = false; warn(); needFreshSms = !fresh(last) } }
+    private fun fresh(l: Location?): Boolean = l != null && System.currentTimeMillis() - l.time < 60_000
     private val presses = ArrayDeque<Long>()
     private val power = object : BroadcastReceiver() { // each power press turns the screen on or off
         override fun onReceive(c: Context, i: Intent) {
@@ -51,11 +52,19 @@ class GuardService : Service(), SensorEventListener {
     private var code = 0
     private val retry = Any()
 
+    private val waiting = mutableMapOf<Int, Int>() // message id -> parts not yet confirmed
     private val sent = object : BroadcastReceiver() {
         override fun onReceive(c: Context, i: Intent) {
-            val n = i.getIntExtra("tries", 0)
-            if (resultCode == Activity.RESULT_OK || n >= 30 || i.getIntExtra("gen", 0) != gen) return
-            later { sendSms(i.getStringExtra("to")!!, i.getStringExtra("text")!!, n + 1) }
+            val id = i.getIntExtra("id", 0)
+            val left = waiting[id] ?: return // this message already finished or failed
+            val to = i.getStringExtra("to")!!
+            if (resultCode != Activity.RESULT_OK) { // any part failed: send the whole message again
+                waiting.remove(id); report(to, "Failed")
+                val n = i.getIntExtra("tries", 0)
+                val g = i.getIntExtra("gen", 0)
+                if (n < 30 && g == gen) later { if (g == gen) sendSms(to, i.getStringExtra("text")!!, n + 1) }
+            } else if (left == 1) { waiting.remove(id); report(to, "Sent") }
+            else waiting[id] = left - 1
         }
     }
 
@@ -99,6 +108,7 @@ class GuardService : Service(), SensorEventListener {
             "DURESS_OFF" -> { arm(); duress(true) }
             "OFF" -> { if (covert || state == ALERT) safe(); state = OFF; prefs.edit().putBoolean("on", false).apply(); stopSelf() }
             "ARM" -> { if (covert) safe(); arm() }
+            "TEST" -> { arm(); if (!covert) numbers().forEach { sendSms(it, "CHANCHAL test message. No emergency.", 30) } }
             else -> arm() // restarted by Android
         }
         return START_STICKY
@@ -166,6 +176,7 @@ class GuardService : Service(), SensorEventListener {
         prefs.edit().putBoolean("fakeOff", off).apply()
         if (covert) return
         covert = true
+        numbers().forEach { prefs.edit().remove("sms$it").apply() }
         handler.removeCallbacks(fire); quiet()
         if (state == ALERT) { if (!pending) warn() } else alert()
         prefs.edit().putBoolean("covert", true).apply()
@@ -190,8 +201,8 @@ class GuardService : Service(), SensorEventListener {
         val old = last
         if (old != null && l.time - old.time < 30_000 && l.accuracy > old.accuracy * 2) return@LocationListener
         last = l
-        if (pending) { handler.removeCallbacks(first); first.run() }
-        else if (needFreshSms) { needFreshSms = false; sms("Current location: ${link(l)}") }
+        if (pending) { if (fresh(l)) { handler.removeCallbacks(first); first.run() } }
+        else if (needFreshSms && fresh(l)) { needFreshSms = false; sms("Current location: ${link(l)}") }
         push(l)
     }
 
@@ -245,20 +256,33 @@ class GuardService : Service(), SensorEventListener {
         }
     }
 
-    private fun sms(text: String) {
-        prefs.getString("phones", "")!!.split(",").map { it.trim() }.filter { it.isNotEmpty() }.forEach { sendSms(it, text, 0) }
+    private fun numbers() = prefs.getString("phones", "")!!.split(",").map { it.trim() }
+        .filter { it.isNotEmpty() }.distinct().take(3)
+
+    private fun sms(text: String) { numbers().forEach { sendSms(it, text, 0) } }
+
+    private fun report(to: String, result: String) {
+        if (covert) return // a silent alert must leave no trace on screen
+        val time = java.text.SimpleDateFormat("h:mm a", java.util.Locale.US).format(java.util.Date())
+        prefs.edit().putString("sms$to", "$result $time").apply()
     }
 
     private fun sendSms(to: String, text: String, tries: Int) {
-        val i = Intent("app.safety.SENT").setPackage(packageName)
-            .putExtra("to", to).putExtra("text", text).putExtra("tries", tries).putExtra("gen", gen)
-        val pi = PendingIntent.getBroadcast(this, ++code, i,
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_CANCEL_CURRENT or PendingIntent.FLAG_ONE_SHOT)
+        val id = ++code
         try {
             @Suppress("DEPRECATION") val manager = SmsManager.getDefault()
             val parts = manager.divideMessage(text)
-            manager.sendMultipartTextMessage(to, null, parts, ArrayList(parts.map { pi }), null)
+            val results = parts.map {
+                val i = Intent("app.safety.SENT").setPackage(packageName).putExtra("id", id)
+                    .putExtra("to", to).putExtra("text", text).putExtra("tries", tries).putExtra("gen", gen)
+                PendingIntent.getBroadcast(this, ++code, i,
+                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_CANCEL_CURRENT or PendingIntent.FLAG_ONE_SHOT)
+            }
+            waiting[id] = parts.size
+            report(to, "Sending")
+            manager.sendMultipartTextMessage(to, null, parts, ArrayList(results), null)
         } catch (e: Exception) {
+            waiting.remove(id); report(to, "Failed")
             val g = gen
             if (tries < 30) later { if (g == gen) sendSms(to, text, tries + 1) }
         }

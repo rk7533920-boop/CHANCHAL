@@ -12,14 +12,15 @@ const [host, id] = location.hash.slice(1).split('/')
 const say = t => document.getElementById('s').textContent = t
 const map = L.map('m').setView([22, 79], 4)
 L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {attribution: '© OpenStreetMap contributors'}).addTo(map)
-let pin
+let pin, follow = true
+for (const e of ['pointerdown', 'touchstart', 'wheel']) map.getContainer().addEventListener(e, () => follow = false, {capture: true, passive: true})
 async function tick() {
   try {
     const r = await fetch(`https://${host}/live/${id}.json`, {cache: 'no-store'})
     const d = r.ok ? await r.json() : null
     if (!d) return say('Not sharing right now: stopped, ended or not started yet.' + (pin ? ' The pin is the last place seen.' : ''))
     const p = [d.lat, d.lng], age = Math.max(0, Math.round((Date.now() - d.at) / 60000))
-    if (pin) pin.setLatLng(p), map.panTo(p)
+    if (pin) { pin.setLatLng(p); if (follow) map.panTo(p) }
     else pin = L.circleMarker(p, {radius: 10, color: '#c93a5b', fillOpacity: 1}).addTo(map), map.setView(p, 16)
     say(age < 1 ? 'Live: updated just now' : `Last update ${age} min ago`)
     const g = document.getElementById('g')

@@ -11,6 +11,9 @@ import android.telephony.SmsManager
 import org.json.JSONObject
 import java.net.*
 import java.util.concurrent.Executors
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.sin
 import kotlin.math.sqrt
 
 class GuardService : Service(), SensorEventListener {
@@ -35,6 +38,7 @@ class GuardService : Service(), SensorEventListener {
     private var fallStart = 0L
     private var fellAt = -10000L
     private var needFreshSms = false
+    private var police = false // only SOS or 5 power presses, never a phone drop
     private var pending = false // first alert waits up to 10 s for a fresh location
     private val first = Runnable { if (pending) { pending = false; warn(); needFreshSms = !fresh(last) } }
     private fun fresh(l: Location?): Boolean = l != null && System.currentTimeMillis() - l.time < 60_000
@@ -44,7 +48,7 @@ class GuardService : Service(), SensorEventListener {
             val t = SystemClock.elapsedRealtime()
             presses.addLast(t)
             while (t - presses.first() > 5000) presses.removeFirst()
-            if (presses.size >= 5) { presses.clear(); countdown() }
+            if (presses.size >= 5) { presses.clear(); countdown(true) }
         }
     }
     private var last: Location? = null
@@ -102,7 +106,7 @@ class GuardService : Service(), SensorEventListener {
             stopSelf(); return START_NOT_STICKY
         }
         when (i?.action) {
-            "TRIGGER" -> { arm(); countdown() }
+            "TRIGGER" -> { arm(); countdown(true) }
             "SAFE" -> safe()
             "DURESS" -> { arm(); duress(false) }
             "DURESS_OFF" -> { arm(); duress(true) }
@@ -140,17 +144,75 @@ class GuardService : Service(), SensorEventListener {
 
     override fun onAccuracyChanged(s: Sensor?, a: Int) {}
 
-    private val fire = Runnable { alert() }
+    // only when the timer runs out: a duress alert calls alert() directly and stays silent
+    private val fire = Runnable { alert(); startSiren() }
 
-    private fun countdown() {
+    private val audio by lazy { getSystemService(AudioManager::class.java) }
+    private var siren: AudioTrack? = null
+    private var oldVolume = -1
+
+    private fun fullVolume() {
+        try {
+            if (oldVolume < 0) oldVolume = audio.getStreamVolume(AudioManager.STREAM_ALARM)
+            audio.setStreamVolume(AudioManager.STREAM_ALARM, audio.getStreamMaxVolume(AudioManager.STREAM_ALARM), 0)
+        } catch (e: SecurityException) {}
+    }
+
+    private fun restoreVolume() {
+        if (oldVolume < 0) return
+        try { audio.setStreamVolume(AudioManager.STREAM_ALARM, oldVolume, 0) } catch (e: SecurityException) {}
+        oldVolume = -1
+    }
+
+    // pauses during a call so she can be heard; otherwise volume keys cannot turn it down
+    private val keepLoud = object : Runnable {
+        override fun run() {
+            val inCall = audio.mode == AudioManager.MODE_IN_CALL || audio.mode == AudioManager.MODE_IN_COMMUNICATION
+            try { if (inCall) siren?.pause() else { fullVolume(); siren?.play() } } catch (e: IllegalStateException) {}
+            handler.postDelayed(this, 500)
+        }
+    }
+    private val sirenEnd = Runnable { stopSiren() }
+
+    private fun startSiren() {
+        if (siren != null) return
+        val rate = 44100
+        var phase = 0.0
+        val wave = ShortArray(rate * 2) { i -> // 1 s rising, 1 s falling
+            phase += 2 * PI * (700 + 900 * (1 - abs(i.toDouble() / rate - 1))) / rate
+            if (sin(phase) >= 0) 32000.toShort() else (-32000).toShort()
+        }
+        try {
+            siren = AudioTrack.Builder()
+                .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build())
+                .setAudioFormat(AudioFormat.Builder().setSampleRate(rate).setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
+                .setTransferMode(AudioTrack.MODE_STATIC).setBufferSizeInBytes(wave.size * 2).build()
+                .apply { write(wave, 0, wave.size); setLoopPoints(0, wave.size, -1); play() }
+            keepLoud.run()
+            handler.postDelayed(sirenEnd, 5 * 60_000L)
+        } catch (e: Exception) {}
+    }
+
+    private fun stopSiren() {
+        handler.removeCallbacks(keepLoud); handler.removeCallbacks(sirenEnd)
+        siren?.release(); siren = null
+        restoreVolume()
+    }
+
+    private fun countdown(manual: Boolean = false) {
+        if (state == COUNTDOWN && manual) police = true
         if (state != ARMED) return
+        police = manual
         state = COUNTDOWN
         endsAt = SystemClock.elapsedRealtime() + WAIT
         notes.notify(2, note("quiet", "Timer"))
         try { // alarm stream, so it also sounds on silent
-            val tone = ToneGenerator(AudioManager.STREAM_ALARM, 50)
-            tone.startTone(ToneGenerator.TONE_PROP_BEEP2, 400)
-            handler.postDelayed({ tone.release() }, 800)
+            fullVolume()
+            val tone = ToneGenerator(AudioManager.STREAM_ALARM, ToneGenerator.MAX_VOLUME)
+            tone.startTone(ToneGenerator.TONE_CDMA_ALERT_CALL_GUARD, 1500)
+            handler.postDelayed({ tone.release(); if (siren == null) restoreVolume() }, 1800)
         } catch (e: RuntimeException) {}
         getSystemService(Vibrator::class.java).vibrate(VibrationEffect.createWaveform(longArrayOf(0, 100, 100, 100, 100, 600), -1),
             AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM).build())
@@ -169,6 +231,25 @@ class GuardService : Service(), SensorEventListener {
         val msg = (if (covert) "DURESS ALERT: I was forced to cancel. Do NOT call or text me. Call 112. "
             else "EMERGENCY ALERT from CHANCHAL. Please call me. ") + where(last)
         sms(msg + liveLine())
+        tellPolice()
+    }
+
+    // once per alert; never during a duress alert, where a ringing call could expose her
+    private fun tellPolice(oldOk: Boolean = false) {
+        if (!police || covert) return
+        val l = last ?: return
+        if (!oldOk && !fresh(l)) return
+        val station = nearest(l) ?: return
+        police = false
+        val to = "+91${station.phone}"
+        val text = "EMERGENCY: A woman needs police help. Please call this number. Location: ${where(l)}" + liveLine()
+        // landlines (starting 1) cannot take SMS; so the nearest thana with a mobile, and a chowki within 5 km, are texted too
+        listOfNotNull(station, nearest(l, sms = true), nearest(l, post = true, max = 5_000f)).distinct()
+            .filter { it.phone[0] in '6'..'9' }.forEach { sendSms("+91${it.phone}", text, 0) }
+        if (checkSelfPermission(android.Manifest.permission.CALL_PHONE) == android.content.pm.PackageManager.PERMISSION_GRANTED) try {
+            getSystemService(android.telecom.TelecomManager::class.java)
+                .placeCall(android.net.Uri.fromParts("tel", to, null), Bundle())
+        } catch (e: SecurityException) {}
     }
 
     private fun duress(off: Boolean) {
@@ -176,6 +257,7 @@ class GuardService : Service(), SensorEventListener {
         prefs.edit().putBoolean("fakeOff", off).apply()
         if (covert) return
         covert = true
+        stopSiren() // the app must look stopped
         numbers().forEach { prefs.edit().remove("sms$it").apply() }
         handler.removeCallbacks(fire); quiet()
         if (state == ALERT) { if (!pending) warn() } else alert()
@@ -203,10 +285,12 @@ class GuardService : Service(), SensorEventListener {
         last = l
         if (pending) { if (fresh(l)) { handler.removeCallbacks(first); first.run() } }
         else if (needFreshSms && fresh(l)) { needFreshSms = false; sms("Current location: ${link(l)}") }
+        if (!pending) tellPolice()
         push(l)
     }
 
     private val noFix = Runnable {
+        tellPolice(true) // no fresh fix in 90 s: use the last known place
         if (needFreshSms && last == null)
             sms("Still no location from my phone. It may be switched off or blocked indoors. Please get help to me.")
     }
@@ -240,17 +324,18 @@ class GuardService : Service(), SensorEventListener {
     }
 
     private fun stopSharing() {
+        stopSiren()
         gps.removeUpdates(onLocation); handler.removeCallbacks(expire)
         handler.removeCallbacks(first); pending = false
         handler.removeCallbacks(update); handler.removeCallbacks(noFix); handler.removeCallbacksAndMessages(retry); gen++
-        covert = false; fakeOff = false
+        covert = false; fakeOff = false; police = false
         if (liveKey.isNotEmpty()) { prefs.edit().putString("dead", liveKey).apply(); wipe(liveKey); liveKey = "" }
         prefs.edit().remove("until").remove("liveKey").remove("covert").remove("fakeOff").apply()
         state = ARMED
     }
 
     private fun safe() {
-        if (state == COUNTDOWN) { handler.removeCallbacks(fire); quiet(); state = ARMED }
+        if (state == COUNTDOWN) { handler.removeCallbacks(fire); quiet(); restoreVolume(); state = ARMED }
         else if (state == ALERT) {
             stopSharing() // no "safe" SMS
         }
@@ -322,6 +407,7 @@ class GuardService : Service(), SensorEventListener {
 
     override fun onDestroy() {
         state = OFF
+        stopSiren()
         sensors.unregisterListener(this); handler.removeCallbacksAndMessages(null)
         gps.removeUpdates(onLocation); quiet()
         wake?.release()
